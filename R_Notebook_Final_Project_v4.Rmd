@@ -1,0 +1,1139 @@
+---
+title: "Bayesian Analysis Final Project - Coral Bleaching"
+output:
+  html_document:
+    df_print: paged
+---
+
+### SECTION 0: Import of needed libraries
+
+The following code section makes the imports of the different libraries needed through the process. Also, it enables the paralelization of executions to improve execution times, for reproducibility matters it fixes a sample seed and, finally, it sets the main pallette for the visuals.
+
+```{r}
+library(rstan)
+library(bayesplot)
+library(loo)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(corrplot)
+library(patchwork)
+library(readr)
+library(scales)
+library(pROC)
+options(mc.cores = parallel::detectCores())
+rstan_options(auto_write = TRUE)
+set.seed(42)
+theme_set(theme_minimal(base_size = 12))
+```
+### SECTION 1: Loading, cleaning and getting the final dataset
+
+###### 1. Loading the dataset
+
+In this section we have loaded the coral bleaching dataset. The main key variables we might use in the project are the following:
+  - Bleaching_Level or Percent_Bleaching  (response)
+  - Latitude, Longitude
+  - Ecoregion, Realm
+  - SST metrics: Temperature_Mean, Temperature_Kelvin_Standard_Deviation, SSTA, SSTA_DHW, SSTA_Frequency, SSTA_Maximum, TSA, TSA_DHW, etc.
+  - Turbidity, Cyclone_Frequency, Distance_to_Shore, Exposure
+
+```{r}
+df_raw <- read_csv("global_bleaching_environmental.csv", show_col_types = FALSE)
+cat("Raw dataset:", nrow(df_raw), "rows,", ncol(df_raw), "columns\n")
+names(df_raw)
+nrow(df_raw)
+head(df_raw)
+```
+###### 2. Filtering the dataset
+
+In order to reduce the number of observations in our dataset, we have chose a certain region: Coral Triangle (Indonesia and Pacific ocean) (Lat [-15, 20], Lon [95, 165])
+
+```{r}
+df_ct <- df_raw %>%
+  filter(
+    Latitude_Degrees >= -15 & Latitude_Degrees <= 20,
+    Longitude_Degrees >= 95 & Longitude_Degrees <= 165
+  )
+cat("\nCoral Triangle subset:", nrow(df_ct), "rows\n")
+```
+###### 3. Selection of the columns for the study
+
+In order to reduce the number of observations in our dataset, we have chose a certain region: Coral Triangle (Indonesia and Pacific ocean)
+
+
+```{r}
+df <- df_ct %>%
+  select(
+    # Target column:
+    bleaching_pct = Percent_Bleaching,
+    # Possible regressors:
+    sst_mean      = Temperature_Mean,
+    ssta_dhw      = SSTA_DHW,
+    ssta_max      = SSTA_Maximum,
+    ssta_freq     = SSTA_Frequency,
+    turbidity     = Turbidity,
+    cyclone_freq  = Cyclone_Frequency,
+    dist_shore    = Distance_to_Shore,
+    exposure      = Exposure,
+    depth         = Depth_m,
+    # Grouping:
+    ecoregion     = Ecoregion_Name,       # was: Ecoregion
+    lat           = Latitude_Degrees,     # was: Latitude
+    lon           = Longitude_Degrees,    # was: Longitude
+    year          = Date_Year
+  ) %>%
+  # Remove rows with missing response or key predictors
+  filter(
+    !is.na(bleaching_pct),
+    !is.na(ssta_dhw),
+    !is.na(sst_mean)
+  ) %>%
+  # We need the target value as a binary variable
+  mutate(
+    bleaching_bin = as.integer(bleaching_pct > 0),
+    ecoregion     = as.factor(ecoregion),
+    ecoregion_id  = as.integer(ecoregion)
+  ) %>%
+  drop_na(ssta_dhw, sst_mean, turbidity, cyclone_freq, dist_shore)
+df <- df %>%
+  mutate(across(c(bleaching_pct, sst_mean, ssta_dhw, ssta_max, ssta_freq,
+                  turbidity, cyclone_freq, dist_shore), as.numeric)) %>%
+  drop_na(bleaching_pct, sst_mean, ssta_dhw, ssta_max, ssta_freq,
+          turbidity, cyclone_freq, dist_shore)
+cat("Clean dataset:", nrow(df), "rows\n")
+cat("Ecoregions:", nlevels(df$ecoregion), "\n")
+cat("Bleaching prevalence:", round(mean(df$bleaching_bin), 3), "\n")
+```
+
+###### 4. Standardize the regressors
+
+Standardize the predictors is necessary for having all the regressors being in the same scale (-1,1) to make the posterior distribution easier to interpret.
+
+```{r}
+predictors <- c("sst_mean", "ssta_dhw", "ssta_max", "ssta_freq",
+                "turbidity", "cyclone_freq", "dist_shore")
+```
+
+### SECTION 2: Exploratory Data Analysis (EDA)
+
+###### 1. Distribution of the response: Bleaching occurence
+
+Basically, first approach to have a bit context of how the target column is distirbuted.
+
+```{r}
+p_resp_bar <- ggplot(df, aes(x = factor(bleaching_bin, labels = c("No","Yes")))) +
+  geom_bar(fill = c("steelblue","coral"), alpha = 0.8) +
+  labs(title = "Binary Occurrence",
+       x = "Bleaching", y = "Count")
+p_resp_hist_full <- ggplot(df, aes(x = bleaching_pct)) +
+  geom_histogram(bins = 50, fill = "coral", color = "white", alpha = 0.8) +
+  labs(title = "All observations",
+       x = "Bleaching (%)", y = "Frequency")
+
+p_resp_hist_zoom <- ggplot(df %>% filter(bleaching_pct > 0), 
+                            aes(x = bleaching_pct)) +
+  geom_histogram(bins = 50, fill = "coral", color = "white", alpha = 0.8) +
+  labs(title = "Bleaching > 0% only",
+       x = "Bleaching (%)", y = "Frequency")
+
+p_resp <- (p_resp_hist_full + p_resp_hist_zoom + p_resp_bar) +
+  plot_annotation(title = "Response Variable Distribution")
+print(p_resp)
+```
+###### 2. Are there points that change their monotony?
+```{r}
+punts_no_monotons <- df %>%
+  group_by(lat, lon) %>%
+  filter(n_distinct(year) >= 3) %>%       
+  arrange(year, .by_group = TRUE) %>%
+  summarise(
+    n_obs    = n(),
+    # COnsecutive differences year to year
+    diffs    = list(diff(bleaching_pct)),
+    .groups  = "drop"
+  ) %>%
+  mutate(
+    # Changes in monotony
+    te_pujada  = sapply(diffs, function(d) any(d > 0)),
+    te_baixada = sapply(diffs, function(d) any(d < 0)),
+    no_monoton = te_pujada & te_baixada    
+  ) %>%
+  filter(no_monoton) %>%
+  arrange(desc(n_obs))
+
+cat("Locations with a monotony change:", nrow(punts_no_monotons), "\n")
+cat("Total points with ≥3 years:    ", df %>% 
+      group_by(lat, lon) %>% 
+      filter(n_distinct(year) >= 3) %>% 
+      nrow(), "\n")
+# Top 6 points with no monotonic variance
+top_punts <- df %>%
+  inner_join(punts_no_monotons %>% select(lat, lon) %>% head(6), 
+             by = c("lat", "lon")) %>%
+  arrange(lat, lon, year)
+
+ggplot(top_punts, aes(x = year, y = bleaching_pct)) +
+  geom_line(color = "coral") +
+  geom_point(size = 2, color = "coral") +
+  facet_wrap(~ paste0("(", round(lat,2), ", ", round(lon,2), ")"),
+             scales = "free_x") +
+  labs(title = "Changes in bleaching monotony",
+       x = "Year", y = "Bleaching (%)") +
+  theme_minimal()
+
+```
+
+###### 3. How the main regressors are related with the bleaching occurence?
+
+The objective of this section is to have a first intuition between the main regressors and the target column.
+
+```{r}
+p_dhw <- ggplot(df, aes(x = ssta_dhw, y = bleaching_pct)) +
+  geom_point(alpha = 0.15, color = "coral") +
+  geom_smooth(method = "loess", color = "darkred", se = TRUE) +
+  labs(title = "Bleaching % vs Degree Heating Weeks",
+       x = "SSTA DHW", y = "Bleaching (%)")
+
+p_sst <- ggplot(df, aes(x = sst_mean, y = bleaching_pct)) +
+  geom_point(alpha = 0.15, color = "steelblue") +
+  geom_smooth(method = "loess", color = "darkblue", se = TRUE) +
+  labs(title = "Bleaching % vs Mean SST",
+       x = "SST Mean (°C)", y = "Bleaching (%)")
+
+p_turb <- ggplot(df, aes(x = turbidity, y = bleaching_pct)) +
+  geom_point(alpha = 0.15, color = "olivedrab") +
+  geom_smooth(method = "loess", color = "darkgreen", se = TRUE) +
+  labs(title = "Bleaching % vs Turbidity",
+       x = "Turbidity", y = "Bleaching (%)")
+p_predictors <- p_dhw + p_sst + p_turb +
+  plot_annotation(title = "Relationship Between Key Predictors and Bleaching")
+print(p_predictors)
+```
+
+
+###### 4. Which is the bleaching prevalence in each region?
+
+The output of this section gives an intuition of how the bleaching percentage is distributed across all the different regions.
+
+```{r}
+p_eco <- df %>%
+  group_by(ecoregion) %>%
+  summarise(
+    prevalence = mean(bleaching_bin),
+    n = n(),
+    .groups = "drop"
+  ) %>%
+  filter(n >= 30) %>%  # Only ecoregions with enough data
+  ggplot(aes(x = reorder(ecoregion, prevalence), y = prevalence)) +
+  geom_col(fill = "coral", alpha = 0.8) +
+  geom_text(aes(label = n), hjust = -0.1, size = 3) +
+  coord_flip() +
+  labs(title = "Bleaching Prevalence by Ecoregion (n ≥ 30)",
+       x = "Ecoregion", y = "Proportion bleached") +
+  scale_y_continuous(labels = percent)
+print(p_eco)
+```
+
+
+###### 5. Correlation between the regressors
+
+The output is the correlation matrix between the different variables.
+
+```{r}
+cor_mat <- df %>%
+  select(all_of(predictors), bleaching_pct) %>%
+  cor(use = "complete.obs")
+corrplot(cor_mat, method = "ellipse", type = "upper",
+         tl.cex = 0.9, title = "Correlation Matrix of Predictors",
+         mar = c(0,0,2,0))
+```
+
+
+###### 6. How it is evolving the bleaching prevalence?
+
+Are we getting better?
+
+```{r}
+p_time <- df %>%
+  group_by(year) %>%
+  summarise(prevalence = mean(bleaching_bin), n = n(), .groups = "drop") %>%
+  filter(n >= 10) %>%
+  ggplot(aes(x = year, y = prevalence)) +
+  geom_line(color = "coral", linewidth = 1) +
+  geom_point(aes(size = n), color = "coral", alpha = 0.7) +
+  labs(title = "Bleaching Prevalence Over Time (Coral Triangle)",
+       x = "Year", y = "Proportion bleached", size = "n obs") +
+  scale_y_continuous(labels = percent)
+print(p_time)
+```
+
+### SECTION 3: Bayesian Models
+
+#### Model 1: Simple Logistic Regression
+```{r}
+stan_model1 <- "
+data {
+  int<lower=0> N;            // number of observations
+  int<lower=1> P;            // number of predictors
+  matrix[N, P] X;            // predictor matrix (standardized)
+  array[N] int<lower=0,upper=1> y;  // binary response
+  int<lower=0> N_new;        // number of new observations for prediction
+  matrix[N_new, P] X_new;    // new predictor matrix
+}
+parameters {
+  real alpha;                // intercept
+  vector[P] beta;            // slopes
+}
+model {
+  // Priors
+  alpha ~ normal(0, 5);
+  beta  ~ normal(0, 2.5);
+
+  // Likelihood
+  y ~ bernoulli_logit(alpha + X * beta);
+}
+generated quantities {
+  // Posterior predictive for training data (model checking)
+  array[N] int y_rep;
+  vector[N] log_lik;
+  // Predictions for new data
+  array[N_new] int y_pred;
+
+  for (n in 1:N) {
+    real eta_n = alpha + X[n] * beta;
+    y_rep[n]  = bernoulli_logit_rng(eta_n);
+    log_lik[n] = bernoulli_logit_lpmf(y[n] | eta_n);
+  }
+  for (n in 1:N_new) {
+    y_pred[n] = bernoulli_logit_rng(alpha + X_new[n] * beta);
+  }
+}
+"
+```
+
+#### Model 2: Hierarchical Logistic — Varying Intercepts
+```{r}
+stan_model2 <- "
+data {
+  int<lower=0> N;
+  int<lower=1> P;
+  int<lower=1> J;            // number of ecoregions
+  matrix[N, P] X;
+  array[N] int<lower=0,upper=1> y;
+  array[N] int<lower=1,upper=J> ecoregion;
+  int<lower=0> N_new;
+  matrix[N_new, P] X_new;
+  array[N_new] int<lower=1,upper=J> ecoregion_new;
+}
+parameters {
+  real mu_alpha;             // global intercept mean
+  real<lower=0> sigma_alpha; // between-ecoregion sd for intercept
+  vector[J] alpha_raw;       // non-centered parameterization
+  vector[P] beta;            // global slopes
+}
+transformed parameters {
+  vector[J] alpha = mu_alpha + sigma_alpha * alpha_raw;
+}
+model {
+  // Hyperpriors
+  mu_alpha    ~ normal(0, 5);
+  sigma_alpha ~ normal(0, 2.5);
+
+  // Group-level (non-centered)
+  alpha_raw ~ std_normal();
+
+  // Slopes
+  beta ~ normal(0, 2.5);
+
+  // Likelihood
+  {
+    vector[N] eta;
+    for (n in 1:N)
+      eta[n] = alpha[ecoregion[n]] + X[n] * beta;
+    y ~ bernoulli_logit(eta);
+  }
+}
+generated quantities {
+  array[N] int y_rep;
+  vector[N] log_lik;
+  array[N_new] int y_pred;
+
+  for (n in 1:N) {
+    real eta_n = alpha[ecoregion[n]] + X[n] * beta;
+    y_rep[n]   = bernoulli_logit_rng(eta_n);
+    log_lik[n] = bernoulli_logit_lpmf(y[n] | eta_n);
+  }
+  for (n in 1:N_new) {
+    y_pred[n] = bernoulli_logit_rng(alpha[ecoregion_new[n]] + X_new[n] * beta);
+  }
+}
+"
+```
+
+#### Model 3: Hierarchical Logistic — Varying Intercepts + Slopes
+```{r}
+stan_model3 <- "
+data {
+  int<lower=0> N;
+  int<lower=1> P;
+  int<lower=1> J;
+  matrix[N, P] X;
+  array[N] int<lower=0,upper=1> y;
+  array[N] int<lower=1,upper=J> ecoregion;
+  int<lower=0> N_new;
+  matrix[N_new, P] X_new;
+  array[N_new] int<lower=1,upper=J> ecoregion_new;
+}
+parameters {
+  // Global means (intercept + slopes)
+  real mu_alpha;
+  vector[P] mu_beta;
+  // Group-level scales: tau[1] = intercept SD, tau[2:(P+1)] = slope SDs
+  vector<lower=0>[P + 1] tau;
+  // Correlation among the (intercept, slopes) random effects (Cholesky factor)
+  cholesky_factor_corr[P + 1] L_Omega;
+  // Non-centered standard-normal effects
+  matrix[P + 1, J] z;
+}
+transformed parameters {
+  vector[J] alpha;
+  matrix[J, P] beta;
+  {
+    vector[P + 1] mu_all;
+    matrix[J, P + 1] b;
+    mu_all[1] = mu_alpha;
+    mu_all[2:(P + 1)] = mu_beta;
+    // Multivariate non-centered parameterization with LKJ correlation
+    b = (rep_matrix(mu_all, J) + diag_pre_multiply(tau, L_Omega) * z)';
+    alpha = b[, 1];
+    for (p in 1:P)
+      beta[, p] = b[, p + 1];
+  }
+}
+model {
+  // Hyperpriors
+  mu_alpha ~ normal(0, 5);
+  mu_beta  ~ normal(0, 2.5);
+  tau      ~ normal(0, 2.5);           // half-normal (constrained > 0)
+  L_Omega  ~ lkj_corr_cholesky(2);     // mild regularization toward independence
+
+  // Group-level (non-centered)
+  to_vector(z) ~ std_normal();
+
+  // Likelihood
+  {
+    vector[N] eta;
+    for (n in 1:N)
+      eta[n] = alpha[ecoregion[n]] + X[n] * beta[ecoregion[n]]';
+    y ~ bernoulli_logit(eta);
+  }
+}
+generated quantities {
+  array[N] int y_rep;
+  vector[N] log_lik;
+  array[N_new] int y_pred;
+  vector[N_new] p_pred;                // posterior predictive probabilities
+  // Posterior correlation matrix of the random effects (for interpretation)
+  matrix[P + 1, P + 1] Omega = multiply_lower_tri_self_transpose(L_Omega);
+
+  for (n in 1:N) {
+    real eta_n = alpha[ecoregion[n]] + X[n] * beta[ecoregion[n]]';
+    y_rep[n]   = bernoulli_logit_rng(eta_n);
+    log_lik[n] = bernoulli_logit_lpmf(y[n] | eta_n);
+  }
+  for (n in 1:N_new) {
+    real eta_new = alpha[ecoregion_new[n]] + X_new[n] * beta[ecoregion_new[n]]';
+    p_pred[n] = inv_logit(eta_new);
+    y_pred[n] = bernoulli_logit_rng(eta_new);
+  }
+}
+"
+```
+
+
+#### Model 4: Hierarchical Beta Regression
+```{r}
+stan_model4 <- "
+data {
+  int<lower=0> N;
+  int<lower=1> P;
+  int<lower=1> J;
+  matrix[N, P] X;
+  vector<lower=0,upper=1>[N] y;  // bleaching proportion in [0,1], 0s and 1s INCLUDED
+  array[N] int<lower=1,upper=J> ecoregion;
+  int<lower=0> N_new;
+  matrix[N_new, P] X_new;
+  array[N_new] int<lower=1,upper=J> ecoregion_new;
+}
+parameters {
+  real mu_alpha;
+  vector[P] mu_beta;
+  real<lower=0> sigma_alpha;
+  vector<lower=0>[P] sigma_beta;
+  vector[J] alpha_raw;
+  matrix[J, P] beta_raw;
+  real<lower=0> phi;            // Beta precision (for the continuous part)
+  real<lower=0,upper=1> zoi;    // P(y is exactly 0 or 1)  -> zero/one inflation
+  real<lower=0,upper=1> coi;    // P(y = 1 | y is 0 or 1)  -> conditional one inflation
+}
+transformed parameters {
+  vector[J] alpha;
+  matrix[J, P] beta;
+  alpha = mu_alpha + sigma_alpha * alpha_raw;
+  for (p in 1:P)
+    beta[, p] = mu_beta[p] + sigma_beta[p] * beta_raw[, p];
+}
+model {
+  // Hyperpriors
+  mu_alpha    ~ normal(0, 5);
+  mu_beta     ~ normal(0, 2.5);
+  sigma_alpha ~ normal(0, 2.5);
+  sigma_beta  ~ normal(0, 1);
+  phi         ~ gamma(2, 0.1);
+  zoi         ~ beta(1, 1);
+  coi         ~ beta(1, 1);
+
+  // Group-level
+  alpha_raw ~ std_normal();
+  to_vector(beta_raw) ~ std_normal();
+
+  // ZOIB likelihood
+  for (n in 1:N) {
+    real mu_n = inv_logit(alpha[ecoregion[n]] + X[n] * beta[ecoregion[n]]');
+    mu_n = fmin(fmax(mu_n, 1e-6), 1 - 1e-6);   // evita Beta degenerada (forma -> 0)
+    if (y[n] == 0)
+      target += log(zoi) + log1m(coi);
+    else if (y[n] == 1)
+      target += log(zoi) + log(coi);
+    else
+      target += log1m(zoi) + beta_lpdf(y[n] | mu_n * phi, (1 - mu_n) * phi);
+  }
+}
+generated quantities {
+  vector[N] log_lik;
+  vector[N] y_rep;
+  vector[N_new] y_pred;
+
+  for (n in 1:N) {
+    real mu_n = inv_logit(alpha[ecoregion[n]] + X[n] * beta[ecoregion[n]]');
+    mu_n = fmin(fmax(mu_n, 1e-6), 1 - 1e-6);
+    if (y[n] == 0)
+      log_lik[n] = log(zoi) + log1m(coi);
+    else if (y[n] == 1)
+      log_lik[n] = log(zoi) + log(coi);
+    else
+      log_lik[n] = log1m(zoi) + beta_lpdf(y[n] | mu_n * phi, (1 - mu_n) * phi);
+    // Posterior predictive draw from the mixture
+    if (bernoulli_rng(zoi))
+      y_rep[n] = bernoulli_rng(coi);          // boundary: 0 or 1
+    else
+      y_rep[n] = beta_rng(mu_n * phi, (1 - mu_n) * phi);
+  }
+  for (n in 1:N_new) {
+    real mu_new = inv_logit(alpha[ecoregion_new[n]] + X_new[n] * beta[ecoregion_new[n]]');
+    mu_new = fmin(fmax(mu_new, 1e-6), 1 - 1e-6);
+    if (bernoulli_rng(zoi))
+      y_pred[n] = bernoulli_rng(coi);
+    else
+      y_pred[n] = beta_rng(mu_new * phi, (1 - mu_new) * phi);
+  }
+}
+"
+```
+
+### SECTION 4: Data preparation for STAN
+
+###### 1. Division of the dataset between train and test subsets
+```{r}
+set.seed(42)                                       
+train_idx <- sample(seq_len(nrow(df)), size = floor(0.8 * nrow(df)))
+test_idx  <- setdiff(seq_len(nrow(df)), train_idx)
+
+# Standardization in training set
+mu_tr <- sapply(df[train_idx, predictors], mean)
+sd_tr <- sapply(df[train_idx, predictors], sd)
+scale_with <- function(d) {
+  d[predictors] <- sweep(sweep(d[predictors], 2, mu_tr, "-"), 2, sd_tr, "/")
+  d
+}
+df_train <- scale_with(df[train_idx, ])
+df_test  <- scale_with(df[test_idx, ])
+
+cat("Train:", nrow(df_train), "| Test:", nrow(df_test), "\n")
+
+X_train <- df_train %>% select(all_of(predictors)) %>% as.matrix()
+X_test  <- df_test  %>% select(all_of(predictors)) %>% as.matrix()
+y_train_bin <- df_train$bleaching_bin
+y_test_bin  <- df_test$bleaching_bin
+
+y_train_beta <- pmin(pmax(df_train$bleaching_pct / 100, 0), 1)
+y_test_beta  <- pmin(pmax(df_test$bleaching_pct  / 100, 0), 1)
+ecoregion_train <- df_train$ecoregion_id
+ecoregion_test  <- df_test$ecoregion_id
+J <- max(c(ecoregion_train, ecoregion_test))
+```
+###### 2. STAN Data structures
+```{r}
+stan_data_m1 <- list(
+  N     = nrow(X_train),
+  P     = ncol(X_train),
+  X     = X_train,
+  y     = y_train_bin,
+  N_new = nrow(X_test),
+  X_new = X_test
+)
+
+stan_data_m2 <- list(
+  N     = nrow(X_train),
+  P     = ncol(X_train),
+  J     = J,
+  X     = X_train,
+  y     = y_train_bin,
+  ecoregion     = ecoregion_train,
+  N_new         = nrow(X_test),
+  X_new         = X_test,
+  ecoregion_new = ecoregion_test
+)
+
+stan_data_m3 <- stan_data_m2  # Same structure
+
+stan_data_m4 <- list(
+  N     = nrow(X_train),
+  P     = ncol(X_train),
+  J     = J,
+  X     = X_train,
+  y     = y_train_beta,
+  ecoregion     = ecoregion_train,
+  N_new         = nrow(X_test),
+  X_new         = X_test,
+  ecoregion_new = ecoregion_test
+)
+```
+
+### SECTION 5: Model Fitting
+
+###### 0. MCMC settings
+```{r}
+n_iter    <- 2000
+n_warmup  <- 1000
+n_chains  <- 4
+n_thin    <- 1
+max_td    <- 12
+
+dir.create("stan_cache", showWarnings = FALSE)
+fit_or_load <- function(name, model_code, data, adapt_delta = 0.95) {
+  path     <- file.path("stan_cache", paste0(name, ".rds"))
+  settings <- list(n_iter, n_warmup, n_chains, n_thin, max_td, adapt_delta)
+  if (file.exists(path)) {
+    cached <- readRDS(path)
+    if (identical(cached$model_code, model_code) &&
+        identical(cached$data, data) &&
+        identical(cached$settings, settings)) {
+      message("Loading cached fit: ", name)
+      return(cached$fit)
+    }
+  }
+  fit <- stan(
+    model_code = model_code, data = data,
+    iter = n_iter, warmup = n_warmup, chains = n_chains, thin = n_thin,
+    control = list(max_treedepth = max_td, adapt_delta = adapt_delta),
+    seed = 42
+  )
+  saveRDS(list(fit = fit, model_code = model_code,
+               data = data, settings = settings), path)
+  fit
+}
+```
+
+###### 1. Fit Model 1: Simple Logistic
+```{r}
+fit1 <- fit_or_load("fit1", stan_model1, stan_data_m1, adapt_delta = 0.9)
+```
+
+###### 2. Fit Model 2: Hierarchical Varying Intercepts
+```{r}
+fit2 <- fit_or_load("fit2", stan_model2, stan_data_m2, adapt_delta = 0.95)
+```
+
+###### 3. Fit Model 3: Hierarchical Varying Intercepts + Slopes
+```{r}
+fit3 <- fit_or_load("fit3", stan_model3, stan_data_m3, adapt_delta = 0.99)
+```
+
+###### 4. Fit Model 4: Hierarchical Beta Regression
+```{r}
+fit4 <- fit_or_load("fit4", stan_model4, stan_data_m4, adapt_delta = 0.95)
+cat("M4 chains run:", fit4@sim$chains, "/", n_chains, "\n")   # (C3) ha de ser 4
+```
+
+### SECTION 6: Diagnostics
+The idea of this section is to make a function that allows to evaluate the models.
+
+```{r}
+diagnose_model <- function(fit, model_name, pars_to_plot) {
+  # Summary
+  print(summary(fit, pars = pars_to_plot)$summary)
+  # Check divergences, treedepth, energy
+  check_hmc_diagnostics(fit)
+  # Rhat and n_eff
+  fit_summary <- summary(fit)$summary
+  cat("Max Rhat:", max(fit_summary[, "Rhat"], na.rm = TRUE), "\n")
+  cat("Min n_eff:", min(fit_summary[, "n_eff"], na.rm = TRUE), "\n")
+  # Traceplots
+  p_trace <- mcmc_trace(fit, pars = pars_to_plot) +
+    ggtitle(paste(model_name, "— Traceplots"))
+  print(p_trace)
+  # Posterior densities
+  p_dens <- mcmc_dens_overlay(fit, pars = pars_to_plot) +
+    ggtitle(paste(model_name, "— Posterior Densities"))
+  print(p_dens)
+  # Rhat plot
+  rhats <- rhat(fit)
+  p_rhat <- mcmc_rhat(rhats) +
+    ggtitle(paste(model_name, "— Rhat"))
+  print(p_rhat)
+  return(invisible(NULL))
+}
+
+# Evaluation of the models by using the previous function
+
+diagnose_model(fit1, "Model 1 Simple Logistic", 
+               c("alpha", paste0("beta[", 1:length(predictors), "]")))
+diagnose_model(fit2, "Model 2 Varying Intercepts",
+               c("mu_alpha", "sigma_alpha", 
+                 paste0("beta[", 1:length(predictors), "]")))
+diagnose_model(fit3, "Model 3 Varying Intercepts+Slopes (LKJ)",
+               c("mu_alpha", 
+                 paste0("mu_beta[", 1:length(predictors), "]"),
+                 paste0("tau[", 1:(length(predictors) + 1), "]")))
+diagnose_model(fit4, "Model 4 ZOIB",
+               c("mu_alpha", "sigma_alpha", 
+                 paste0("mu_beta[", 1:length(predictors), "]"), "phi", "zoi", "coi"))
+```
+
+### SECTION 7: Posterior Analysis & Interpretation
+
+```{r}
+# Model 3: Posterior of global slopes
+beta_names <- predictors
+posterior_m3 <- as.data.frame(fit3, pars = "mu_beta")
+colnames(posterior_m3) <- beta_names
+p_posteriors <- posterior_m3 %>%
+  pivot_longer(everything(), names_to = "predictor", values_to = "value") %>%
+  ggplot(aes(x = value, fill = predictor)) +
+  geom_density(alpha = 0.5) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+  facet_wrap(~predictor, scales = "free") +
+  labs(title = "Model 3: Posterior Distributions of Global Slopes (μ_β)",
+       x = "Coefficient value", y = "Density") +
+  theme(legend.position = "none")
+print(p_posteriors)
+
+# Hierarchical shrinkage visualization (Model 3) 
+# Compare ecoregion-specific slopes for ssta_dhw (key predictor)
+dhw_idx <- which(predictors == "ssta_dhw")
+eco_labels <- levels(df$ecoregion)
+# Extract ecoregion-specific slopes for DHW
+beta_eco_dhw <- as.data.frame(fit3, pars = paste0("beta[", 1:J, ",", dhw_idx, "]"))
+# Compute summaries
+eco_dhw_summary <- data.frame(
+  ecoregion = eco_labels[1:J],
+  mean  = apply(beta_eco_dhw, 2, mean),
+  lower = apply(beta_eco_dhw, 2, quantile, 0.025),
+  upper = apply(beta_eco_dhw, 2, quantile, 0.975)
+)
+# Global mean
+global_dhw_mean <- mean(as.data.frame(fit3, pars = "mu_beta")[[dhw_idx]])
+p_shrinkage <- ggplot(eco_dhw_summary,
+                      aes(x = reorder(ecoregion, mean), y = mean)) +
+  geom_pointrange(aes(ymin = lower, ymax = upper), color = "coral") +
+  geom_hline(yintercept = global_dhw_mean, linetype = "dashed",
+             color = "steelblue", linewidth = 0.8) +
+  coord_flip() +
+  labs(title = "Hierarchical Shrinkage: Effect of DHW by Ecoregion",
+       subtitle = "Dashed line = global mean effect (μ_β[DHW])",
+       x = "Ecoregion", y = "Coefficient (β_DHW)")
+print(p_shrinkage)
+
+# Odds ratios (Model 3 global slopes) 
+or_samples <- exp(as.matrix(posterior_m3))
+or_summary <- data.frame(
+  predictor = beta_names,
+  OR_mean   = apply(or_samples, 2, mean),
+  OR_lower  = apply(or_samples, 2, quantile, 0.025),
+  OR_upper  = apply(or_samples, 2, quantile, 0.975)
+)
+p_or <- ggplot(or_summary, aes(x = reorder(predictor, OR_mean), y = OR_mean)) +
+  geom_pointrange(aes(ymin = OR_lower, ymax = OR_upper), color = "darkred") +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  coord_flip() +
+  labs(title = "Odds Ratios for Bleaching Occurrence (Model 3)",
+       subtitle = "Per 1 SD increase in predictor",
+       x = "Predictor", y = "Odds Ratio (95% CrI)")
+print(p_or)
+```
+
+### SECTION 8: Posterior Predictive Checks
+
+```{r}
+# PPC for Model 3 (Binary)
+y_rep_m3 <- as.matrix(fit3, pars = "y_rep")
+# Proportion of 1s in replicated datasets vs observed
+p_ppc_prop <- ppc_stat(y_train_bin, y_rep_m3, stat = "mean") +
+  ggtitle("PPC: Proportion of Bleaching (Model 3)")
+print(p_ppc_prop)
+# Bar plot overlay
+p_ppc_bar <- ppc_bars(y_train_bin, y_rep_m3[1:50, ]) +
+  ggtitle("PPC: Observed vs Replicated Bleaching Counts (Model 3)")
+print(p_ppc_bar)
+
+# PPC for Model 4 (ZOIB) 
+y_rep_m4 <- as.matrix(fit4, pars = "y_rep")
+p_ppc_beta <- ppc_dens_overlay(y_train_beta, y_rep_m4[1:100, ]) +
+  ggtitle("PPC: Observed vs Replicated Bleaching Severity (Model 4)") +
+  xlim(0, 1)
+print(p_ppc_beta)
+
+prop_zero <- function(y) mean(y < 0.02)
+print(ppc_stat(y_train_beta, y_rep_m4, stat = prop_zero) +
+        ggtitle("PPC M4: fraction of ~zero observations"))
+
+# Bayesian p-value (Model 3) 
+# Test statistic: proportion of bleaching
+T_obs <- mean(y_train_bin)
+T_rep <- apply(y_rep_m3, 1, mean)
+p_value_bayes <- mean(T_rep >= T_obs)
+cat("Bayesian p-value (proportion, Model 3):", round(p_value_bayes, 3), "\n")
+
+p_bpv <- ggplot(data.frame(T_rep = T_rep), aes(x = T_rep)) +
+  geom_histogram(bins = 40, fill = "steelblue", alpha = 0.7) +
+  geom_vline(xintercept = T_obs, color = "red", linewidth = 1.2) +
+  labs(title = paste0("Bayesian p-value = ", round(p_value_bayes, 3)),
+       subtitle = "Test statistic: mean(y)",
+       x = "Replicated T(y_rep)", y = "Frequency")
+print(p_bpv)
+```
+
+### SECTION 9: Model Comparison (LOO-CV & WAIC)
+
+```{r}
+old_cores <- getOption("mc.cores")
+options(mc.cores = 1)
+loo1 <- loo(fit1, save_psis = TRUE, cores = 1)
+loo2 <- loo(fit2, save_psis = TRUE, cores = 1)
+loo3 <- loo(fit3, save_psis = TRUE, cores = 1)
+loo4 <- loo(fit4, save_psis = TRUE, cores = 1)
+options(mc.cores = old_cores)
+
+# WAIC
+waic1 <- waic(extract_log_lik(fit1))
+waic2 <- waic(extract_log_lik(fit2))
+waic3 <- waic(extract_log_lik(fit3))
+
+# Binary models
+comp_bin <- data.frame(
+  Model = c("M1: Simple Logistic", "M2: Varying Intercepts", "M3: Varying Int.+Slopes (LKJ)"),
+  LOOIC = sapply(list(loo1, loo2, loo3),  function(l) l$estimates["looic", "Estimate"]),
+  WAIC  = sapply(list(waic1, waic2, waic3), function(w) w$estimates["waic", "Estimate"]),
+  p_loo = sapply(list(loo1, loo2, loo3),  function(l) l$estimates["p_loo", "Estimate"])
+)
+cat("\n Binary models (comparable) \n")
+print(comp_bin)
+
+cat("\nloo_compare (binary models):\n")
+print(loo_compare(list(M1 = loo1, M2 = loo2, M3 = loo3)))
+
+cat("\nPareto-k > 0.7  |",
+    "M1:", sum(loo1$diagnostics$pareto_k > 0.7),
+    "M2:", sum(loo2$diagnostics$pareto_k > 0.7),
+    "M3:", sum(loo3$diagnostics$pareto_k > 0.7),
+    "M4:", sum(loo4$diagnostics$pareto_k > 0.7), "\n")
+
+cat("\nM4 (ZOIB) LOOIC:", round(loo4$estimates["looic", "Estimate"], 1),
+    "— suport diferent (mescla 0/1 + Beta), no comparable amb M1-M3\n")
+
+p_comp <- ggplot(comp_bin, aes(x = reorder(Model, LOOIC), y = LOOIC)) +
+  geom_col(fill = "steelblue", alpha = 0.8) +
+  coord_flip() +
+  labs(title = "Binary Model Comparison by LOO-IC",
+       x = "", y = "LOO-IC (lower is better)")
+print(p_comp)
+```
+
+### SECTION 10: Predictive Performance on Test Set
+
+```{r}
+# Test predictions (Model 3 — Binary) 
+p_pred_m3 <- as.matrix(fit3, pars = "p_pred")
+pred_prob_m3 <- colMeans(p_pred_m3)
+
+# AUC
+roc_m3 <- pROC::roc(y_test_bin, pred_prob_m3, quiet = TRUE)
+cat("Test AUC (M3):", round(as.numeric(pROC::auc(roc_m3)), 3), "\n")
+
+thr <- mean(y_train_bin)
+pred_class_m3 <- factor(as.integer(pred_prob_m3 > thr), levels = c(0, 1))
+obs           <- factor(y_test_bin, levels = c(0, 1))
+conf_mat <- table(Predicted = pred_class_m3, Observed = obs)
+cat("\n--- Confusion Matrix (Model 3, threshold =", round(thr, 3), ") ---\n")
+print(conf_mat)
+accuracy    <- sum(diag(conf_mat)) / sum(conf_mat)
+sensitivity <- conf_mat["1", "1"] / sum(conf_mat[, "1"])
+specificity <- conf_mat["0", "0"] / sum(conf_mat[, "0"])
+cat("Accuracy:   ", round(accuracy, 4), "\n")
+cat("Sensitivity:", round(sensitivity, 4), "\n")
+cat("Specificity:", round(specificity, 4), "\n")
+
+# Test predictions (Model 4 — ZOIB) 
+y_pred_m4 <- as.matrix(fit4, pars = "y_pred")
+pred_mean_m4 <- colMeans(y_pred_m4)
+pos <- y_test_beta > 0
+cat("\nModel 4 (ZOIB) — MAE (all):", round(mean(abs(pred_mean_m4 - y_test_beta)), 4),
+    "| MAE (bleached > 0):", round(mean(abs(pred_mean_m4[pos] - y_test_beta[pos])), 4),
+    "| RMSE (all):", round(sqrt(mean((pred_mean_m4 - y_test_beta)^2)), 4), "\n")
+mae_m4  <- mean(abs(pred_mean_m4 - y_test_beta))
+rmse_m4 <- sqrt(mean((pred_mean_m4 - y_test_beta)^2))
+
+# Observed vs Predicted plot 
+p_pred <- ggplot(data.frame(observed = y_test_beta, predicted = pred_mean_m4),
+                 aes(x = observed, y = predicted)) +
+  geom_point(alpha = 0.3, color = "coral") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  labs(title = "Observed vs Predicted Bleaching Severity (Model 4, ZOIB)",
+       x = "Observed", y = "Predicted (posterior mean)") +
+  coord_equal(xlim = c(0,1), ylim = c(0,1))
+print(p_pred)
+```
+
+### SECTION 11: Summary of results
+
+```{r}
+cat("\n")
+cat("================================================================\n")
+cat("SUMMARY OF RESULTS\n")
+cat("================================================================\n")
+cat("\n1. Binary Model Comparison (LOO-IC, lower is better):\n")
+print(comp_bin)
+cat("\n   M4 (ZOIB) reported separately (not comparable): LOOIC =",
+    round(loo4$estimates["looic", "Estimate"], 1), "\n")
+cat("\n2. Best Binary Model (M3, LKJ) — Test Set:\n")
+cat("   AUC:        ", round(as.numeric(pROC::auc(roc_m3)), 3), "\n")
+cat("   Threshold:  ", round(thr, 3), "(train prevalence)\n")
+cat("   Accuracy:   ", round(accuracy, 4), "\n")
+cat("   Sensitivity:", round(sensitivity, 4), "\n")
+cat("   Specificity:", round(specificity, 4), "\n")
+cat("\n3. Severity Model (M4, ZOIB) — Test Set:\n")
+cat("   MAE (all):         ", round(mae_m4, 4), "\n")
+cat("   MAE (bleached > 0):", round(mean(abs(pred_mean_m4[pos] - y_test_beta[pos])), 4), "\n")
+cat("   RMSE (all):        ", round(rmse_m4, 4), "\n")
+cat("\n4. Bayesian p-value (M3):", round(p_value_bayes, 3), "\n")
+cat("================================================================\n")
+```
+
+
+### SECTION 12: Prior Sensitivity — Regularized Horseshoe
+
+Refitting the occurrence model with a regularized horseshoe prior on the slopes (Bayesian variable selection).
+
+```{r, warning=FALSE, message=FALSE}
+stan_model_hs <- "
+data {
+  int<lower=0> N;
+  int<lower=1> P;
+  int<lower=1> J;
+  matrix[N, P] X;
+  array[N] int<lower=0,upper=1> y;
+  array[N] int<lower=1,upper=J> ecoregion;
+  real<lower=0> scale_global;
+  real<lower=0> slab_scale;
+  real<lower=0> slab_df;
+}
+parameters {
+  real mu_alpha;
+  real<lower=0> sigma_alpha;
+  vector[J] alpha_raw;
+  vector[P] z;
+  real<lower=0> tau;
+  vector<lower=0>[P] lambda;
+  real<lower=0> caux;
+}
+transformed parameters {
+  vector[J] alpha = mu_alpha + sigma_alpha * alpha_raw;
+  vector[P] beta;
+  {
+    real c2 = square(slab_scale) * caux;
+    vector[P] lambda2 = square(lambda);
+    vector[P] lambda_tilde = sqrt(c2 * lambda2 ./ (c2 + square(tau) * lambda2));
+    beta = z .* lambda_tilde * tau;
+  }
+}
+model {
+  z          ~ std_normal();
+  lambda     ~ cauchy(0, 1);
+  tau        ~ cauchy(0, scale_global);
+  caux       ~ inv_gamma(0.5 * slab_df, 0.5 * slab_df);
+  mu_alpha    ~ normal(0, 5);
+  sigma_alpha ~ normal(0, 2.5);
+  alpha_raw   ~ std_normal();
+  y ~ bernoulli_logit(alpha[ecoregion] + X * beta);
+}
+generated quantities {
+  vector[N] log_lik;
+  for (n in 1:N)
+    log_lik[n] = bernoulli_logit_lpmf(y[n] | alpha[ecoregion[n]] + X[n] * beta);
+}
+"
+```
+
+```{r, warning=FALSE, message=FALSE}
+m0 <- 2
+scale_global <- (m0 / (length(predictors) - m0)) / sqrt(length(y_train_bin))
+stan_data_hs <- list(
+  N = nrow(X_train), P = ncol(X_train), J = J,
+  X = X_train, y = y_train_bin, ecoregion = ecoregion_train,
+  scale_global = scale_global, slab_scale = 2, slab_df = 4
+)
+fit_hs <- fit_or_load("fit_hs", stan_model_hs, stan_data_hs, adapt_delta = 0.99)
+
+old_cores <- getOption("mc.cores"); options(mc.cores = 1)
+loo_hs <- loo(fit_hs, save_psis = TRUE, cores = 1)
+options(mc.cores = old_cores)
+cat("LOO-IC | M2:", round(loo2$estimates["looic","Estimate"], 1),
+    "| M3:", round(loo3$estimates["looic","Estimate"], 1),
+    "| M5 (Horseshoe):", round(loo_hs$estimates["looic","Estimate"], 1), "\n")
+```
+
+```{r, warning=FALSE, message=FALSE}
+get_slopes <- function(fit, par, prior) {
+  s <- summary(fit, pars = par)$summary
+  data.frame(predictor = predictors, prior = prior,
+             mean = s[, "mean"], lo = s[, "2.5%"], hi = s[, "97.5%"])
+}
+slopes_cmp <- rbind(
+  get_slopes(fit2, "beta",    "M2: Normal(0, 2.5)"),
+  get_slopes(fit3, "mu_beta", "M3: Normal (hierarchical)"),
+  get_slopes(fit_hs, "beta",  "M5: Regularized Horseshoe")
+)
+slopes_cmp$predictor <- factor(slopes_cmp$predictor, levels = rev(predictors))
+
+ggplot(slopes_cmp, aes(x = mean, y = predictor, color = prior)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_pointrange(aes(xmin = lo, xmax = hi),
+                  position = position_dodge(width = 0.6)) +
+  labs(title = "Prior Sensitivity: Population Slopes under Different Priors",
+       x = "Coefficient (log-odds, standardized predictors)", y = "", color = "Model / prior") +
+  theme(legend.position = "bottom")
+```
+
+### SECTION 13: Frequentist Benchmark
+
+Comparing the Bayesian hierarchical model against frequentist baselines (glm and glmer) by test-set AUC.
+
+```{r, warning=FALSE, message=FALSE}
+library(lme4)
+
+form_glm   <- as.formula(paste("bleaching_bin ~", paste(predictors, collapse = " + ")))
+form_glmer <- as.formula(paste("bleaching_bin ~", paste(predictors, collapse = " + "),
+                               "+ (1 | ecoregion_id)"))
+
+glm_fit   <- glm(form_glm, data = df_train, family = binomial)
+glmer_fit <- glmer(form_glmer, data = df_train, family = binomial,
+                   control = glmerControl(optimizer = "bobyqa"))
+
+prob_glm   <- predict(glm_fit,   newdata = df_test, type = "response")
+prob_glmer <- predict(glmer_fit, newdata = df_test, type = "response", allow.new.levels = TRUE)
+
+auc_glm   <- as.numeric(pROC::auc(pROC::roc(y_test_bin, prob_glm,   quiet = TRUE)))
+auc_glmer <- as.numeric(pROC::auc(pROC::roc(y_test_bin, prob_glmer, quiet = TRUE)))
+auc_m3    <- as.numeric(pROC::auc(roc_m3))
+
+bench <- data.frame(
+  Model = c("glm (no pooling, frequentist)",
+            "glmer (varying intercepts, frequentist)",
+            "M3 (varying int.+slopes, Bayesian)"),
+  Test_AUC = round(c(auc_glm, auc_glmer, auc_m3), 3)
+)
+print(bench)
+```
+
+### SECTION 14: Model Criticism — Naive Beta vs ZOIB
+
+Showing that a naive hierarchical Beta cannot reproduce the mass of zeros, motivating the ZOIB.
+
+```{r, warning=FALSE, message=FALSE}
+stan_model_beta <- "
+data {
+  int<lower=0> N;
+  int<lower=1> P;
+  int<lower=1> J;
+  matrix[N, P] X;
+  vector<lower=0,upper=1>[N] y;
+  array[N] int<lower=1,upper=J> ecoregion;
+}
+parameters {
+  real mu_alpha;
+  vector[P] mu_beta;
+  real<lower=0> sigma_alpha;
+  vector<lower=0>[P] sigma_beta;
+  vector[J] alpha_raw;
+  matrix[J, P] beta_raw;
+  real<lower=0> phi;
+}
+transformed parameters {
+  vector[J] alpha = mu_alpha + sigma_alpha * alpha_raw;
+  matrix[J, P] beta;
+  for (p in 1:P)
+    beta[, p] = mu_beta[p] + sigma_beta[p] * beta_raw[, p];
+}
+model {
+  mu_alpha    ~ normal(0, 5);
+  mu_beta     ~ normal(0, 2.5);
+  sigma_alpha ~ normal(0, 2.5);
+  sigma_beta  ~ normal(0, 1);
+  phi         ~ gamma(2, 0.1);
+  alpha_raw ~ std_normal();
+  to_vector(beta_raw) ~ std_normal();
+  for (n in 1:N) {
+    real mu_n = inv_logit(alpha[ecoregion[n]] + X[n] * beta[ecoregion[n]]');
+    y[n] ~ beta(mu_n * phi, (1 - mu_n) * phi);
+  }
+}
+generated quantities {
+  vector[N] log_lik;
+  vector[N] y_rep;
+  for (n in 1:N) {
+    real mu_n = inv_logit(alpha[ecoregion[n]] + X[n] * beta[ecoregion[n]]');
+    log_lik[n] = beta_lpdf(y[n] | mu_n * phi, (1 - mu_n) * phi);
+    y_rep[n]   = beta_rng(mu_n * phi, (1 - mu_n) * phi);
+  }
+}
+"
+```
+
+```{r, warning=FALSE, message=FALSE}
+eps <- 0.001
+y_train_beta_eps <- pmin(pmax(df_train$bleaching_pct / 100, eps), 1 - eps)
+stan_data_beta <- list(
+  N = nrow(X_train), P = ncol(X_train), J = J,
+  X = X_train, y = y_train_beta_eps, ecoregion = ecoregion_train
+)
+fit_beta <- fit_or_load("fit_beta", stan_model_beta, stan_data_beta, adapt_delta = 0.95)
+
+old_cores <- getOption("mc.cores"); options(mc.cores = 1)
+loo_beta <- loo(fit_beta, save_psis = TRUE, cores = 1)
+options(mc.cores = old_cores)
+cat("Naive Beta LOOIC:", round(loo_beta$estimates["looic","Estimate"], 1),
+    "| ZOIB LOOIC:", round(loo4$estimates["looic","Estimate"], 1), "\n")
+```
+
+```{r, warning=FALSE, message=FALSE}
+prop_zero <- function(y) mean(y < 0.02)
+y_rep_beta <- as.matrix(fit_beta, pars = "y_rep")
+
+p_naive <- ppc_stat(y_train_beta, y_rep_beta, stat = prop_zero) +
+  ggtitle("Naive Beta: fraction of ~zero observations") + xlim(0, 0.9)
+p_zoib <- ppc_stat(y_train_beta, y_rep_m4, stat = prop_zero) +
+  ggtitle("ZOIB: fraction of ~zero observations") + xlim(0, 0.9)
+print(p_naive)
+print(p_zoib)
+```
